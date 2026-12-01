@@ -17,9 +17,14 @@ from marks.anchors import ReviewStatus
 from marks.projection import ProjectedMark
 from marks.register import MarkRegister
 from marks.review import ReviewRejected, review
+from pinning.ledger import PinLedger, UnknownPinOrder, UnknownPinReceipt
+from pinning.orders import PinConflict, claim_order, clamp_order
+from pinning.pages import render_order_page, render_receipt_basis, render_receipt_page
+from pinning.report import report_pin
 from proof.forms import initialize_form_contexts, read_integer
 from proof.grid import build_grid_view, render_grid
-from proof.workbench import render_document, render_home, render_placement, submit_pick, view
+from proof.workbench import (render_current_state, render_document, render_home,
+                             render_placement, submit_pick, view)
 from release.archive import IssuedProof, ProofLookupRejected, initialize_archive, lookup
 from release.issue import IssueFailed, issue
 from release.readiness import ProofNotReady
@@ -66,12 +71,28 @@ def _return_link(href: str) -> str:
     return f'<p><a href="{escape(href)}">返回当前校样</a></p>'
 
 
+def _pin_section(issued: IssuedProof) -> str:
+    receipt = issued.pin
+    if receipt is None:
+        return ''
+    x, y = receipt.pin_point
+    return (f'<h2>同位针记</h2>'
+            f'<p data-proof-pin-receipt="{receipt.receipt_id}" data-pin-order="{receipt.pin_id}" '
+            f'data-pin-paper-mark="{receipt.paper_mark_id}" data-pin-film-mark="{receipt.film_mark_id}" '
+            f'data-pin-grid-x="{x}" data-pin-grid-y="{y}">实记 #{receipt.receipt_id}，'
+            f'同位单 #{receipt.pin_id}：纸点 #{receipt.paper_mark_id}、片点 #{receipt.film_mark_id}，'
+            f'实针纸格 ({x},{y})。</p>'
+            f'{render_receipt_basis(receipt)}'
+            f'<p><a href="{escape(receipt.href)}">实记原号地址</a></p>')
+
+
 def _issued_page(issued: IssuedProof) -> str:
     marks = tuple(ProjectedMark(line.mark_id, line.medium, line.paper_point, ReviewStatus.REVIEWED)
                   for line in issued.worksheet.lines)
     grid = build_grid_view(issued.media, issued.placement.transform, marks)
     return (f'<p data-proof-id="{issued.proof_id}">固定样张 #{issued.proof_id}，工作单 {escape(issued.job_no)}。</p>'
             f'{render_placement(issued.placement)}{render_grid(grid)}{render_worksheet(issued.worksheet)}'
+            f'{_pin_section(issued)}'
             f'<p><a href="{escape(issued.href)}">样张原号地址</a></p>'
             f'{_return_link(f"/jobs/{issued.job_no}")}')
 
@@ -89,6 +110,12 @@ def _get(db: sqlite3.Connection, parts: list[str], fields: dict[str, str]) -> Re
     if len(parts) == 2:
         page = view(db, job_no)
         return Response(200, f'校样 {job_no}', page.html)
+    if len(parts) == 4 and parts[2] == 'pin-orders':
+        pin_id = _number({'pin_id': parts[3]}, 'pin_id')
+        return Response(200, f'同位单 #{pin_id}', render_order_page(db, job_no, pin_id))
+    if len(parts) == 4 and parts[2] == 'pin-receipts':
+        receipt_id = _number({'receipt_id': parts[3]}, 'receipt_id')
+        return Response(200, f'实记 #{receipt_id}', render_receipt_page(db, job_no, receipt_id))
     if len(parts) == 3 and parts[2] == 'lookup':
         proof_id = _number(fields, 'proof_id')
     elif len(parts) == 4 and parts[2] == 'proofs':
@@ -108,11 +135,31 @@ def _post(db: sqlite3.Connection, parts: list[str], fields: dict[str, str]) -> R
         return _redirect(opened.href)
     if parts == ['sample']:
         return _redirect(load_sample(db, read_sample_definition(SAMPLE_PATH)).href)
-    if len(parts) != 3 or parts[0] != 'jobs':
+    if len(parts) < 2 or parts[0] != 'jobs':
         raise UnknownRoute('没有这个操作。')
-    _, job_no, action = parts
+    job_no = parts[1]
+    if len(parts) == 3 and parts[2] == 'pin-orders':
+        order = claim_order(db, job_no, _number(fields, 'revision'),
+                            _number(fields, 'paper_mark_id'), _number(fields, 'film_mark_id'))
+        return Response(201, f'同位单 #{order.pin_id} 已领取',
+                        render_order_page(db, job_no, order.pin_id), order.href)
+    if len(parts) == 5 and parts[2] == 'pin-orders' and parts[4] == 'clamp':
+        pin_id = _number({'pin_id': parts[3]}, 'pin_id')
+        order = clamp_order(db, job_no, pin_id, _number(fields, 'basis_revision'))
+        return Response(200, f'同位单 #{order.pin_id} 已确认夹存',
+                        render_order_page(db, job_no, order.pin_id))
+    if len(parts) == 5 and parts[2] == 'pin-orders' and parts[4] == 'report':
+        pin_id = _number({'pin_id': parts[3]}, 'pin_id')
+        receipt = report_pin(db, job_no, pin_id,
+                             (_number(fields, 'x'), _number(fields, 'y')),
+                             _number(fields, 'basis_revision'))
+        return Response(200, f'实记 #{receipt.receipt_id}',
+                        render_receipt_page(db, job_no, receipt.receipt_id), receipt.href)
+    if len(parts) != 3:
+        raise UnknownRoute('没有这个操作。')
     job = JobCatalog(db).require_job(job_no)
     link = _return_link(job.href)
+    action = parts[2]
     if action == 'place':
         dx = _number(fields, 'dx') if 'dx' in fields else None
         dy = _number(fields, 'dy') if 'dy' in fields else None
@@ -179,10 +226,14 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     job = JobCatalog(db).get_job(parts[1])
                     if job is not None:
                         href = job.href
-                response = _dispatch(db, method, parts, fields)
+                try:
+                    response = _dispatch(db, method, parts, fields)
+                except PinConflict as error:
+                    response = self._pin_conflict(db, href, str(error))
         except JobOpenError as error:
             response = self._error(409 if error.conflict else 400, str(error), href)
-        except (UnknownJob, UnknownRoute, ProofLookupRejected) as error:
+        except (UnknownJob, UnknownRoute, ProofLookupRejected,
+                UnknownPinOrder, UnknownPinReceipt) as error:
             response = self._error(404, str(error), href)
         except (BadRequest, InvalidMove, UndoRejected, ReviewRejected) as error:
             response = self._error(400, str(error), href)
@@ -193,6 +244,14 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         except sqlite3.Error:
             response = self._error(503, '数据库暂时无法完成请求。', href)
         self._respond(response)
+
+    def _pin_conflict(self, db: sqlite3.Connection, href: str, message: str) -> Response:
+        body = f'<p role="alert">{escape(message)}</p>'
+        if href == '/':
+            return Response(409, '请求未完成', body + '<p><a href="/">返回开单页</a></p>')
+        job_no = href.rsplit('/', 1)[-1]
+        body += render_current_state(db, job_no) + _return_link(href)
+        return Response(409, '请求未完成', body)
 
     def _error(self, status: int, message: str, href: str) -> Response:
         link = '<p><a href="/">返回开单页</a></p>' if href == '/' else _return_link(href)
@@ -222,6 +281,7 @@ def initialize_workbench(database: str | Path) -> None:
         PlacementLedger(db).initialize()
         initialize_form_contexts(db)
         MarkRegister(db).initialize()
+        PinLedger(db).initialize()
         initialize_archive(db)
 
 

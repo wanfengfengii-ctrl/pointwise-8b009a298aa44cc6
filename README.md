@@ -40,8 +40,13 @@ POST 使用 `application/x-www-form-urlencoded`。单号为 1–64 个 ASCII 字
 | `POST /jobs/{job}/review` | `mark_id`。重复提交同一编号返回已复核状态。 |
 | `POST /jobs/{job}/issue` | 无字段。201 返回固定样张，`Location` 为其查回地址。 |
 | `GET /jobs/{job}/proofs/{id}` | 按号读取固定校样和修版单。页面查样控件也可用 `GET /jobs/{job}/lookup?proof_id={id}`。 |
+| `POST /jobs/{job}/pin-orders` | 领双层同位针记。`revision` 为校样页所见版，`paper_mark_id`、`film_mark_id` 为同单已复核、纸内同格的两点。201 跳转同位单页，每单只领一次。 |
+| `GET /jobs/{job}/pin-orders/{id}` | 同位单页：针格、两点介质坐标、下针排版与报实状态，附夹存与报实控件。 |
+| `POST /jobs/{job}/pin-orders/{id}/clamp` | `basis_revision` 为所见当前版号，确认独立夹存。 |
+| `POST /jobs/{job}/pin-orders/{id}/report` | `x`、`y` 为实针纸格，`basis_revision` 为下针排版版号。200 指向实记页，同号同格重报复领原执。 |
+| `GET /jobs/{job}/pin-receipts/{receipt}` | 实记页：首次报实的针格、两点原号及下针排版依据。 |
 
-请求或业务输入无效返回 400。未知工作单和不能按本单查回的样张返回 404。重复单号、签样资格不足返回 409。数据库操作失败返回 503。串单或不匹配的取点上下文、越界点、错单动作及错单复核都会明示失败。签样资格要求至少一条本单已复核标记，签样只纳入当时已复核的条目。签存任何部分失败都撤回本次新增。
+请求或业务输入无效返回 400。未知工作单和不能按本单查回的样张返回 404。重复单号、签样资格不足返回 409。数据库操作失败返回 503。串单或不匹配的取点上下文、越界点、错单动作及错单复核都会明示失败。签样资格要求至少一条本单已复核标记，签样只纳入当时已复核的条目。签存任何部分失败都撤回本次新增。同位针记的领单、保护、夹存、报实与签样联动规则见 `PINNING.md`。
 
 ## Python 接口
 
@@ -54,6 +59,7 @@ POST 使用 `application/x-www-form-urlencoded`。单号为 1–64 个 ASCII 字
 | 校样与取点 | `proof.workbench.view`、`submit_pick`；受理已解析的业务参数可调用 `marks.intake.pick` |
 | 复核 | `marks.review.review` |
 | 签样与领取 | `release.issue.issue`、`release.archive.lookup` |
+| 同位针记 | `pinning.orders.claim_order`、`clamp_order`、`pinning.report.report_pin`、`pinning.ledger.PinLedger` |
 
 ## 回归与演示
 

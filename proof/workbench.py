@@ -10,6 +10,7 @@ from jobs.catalog import JobCatalog, SheetJob
 from marks.intake import PickRejected, pick
 from marks.projection import ProjectedMark, project_marks
 from marks.register import MarkRegister
+from pinning.pages import render_pin_section
 from proof.forms import (InvalidPickForm, PickFormContext, create_pick_forms,
                          read_pick_submission, render_pick_forms)
 from proof.grid import GridView, build_grid_view, render_grid
@@ -148,6 +149,7 @@ def view(db: sqlite3.Connection, job_no: str) -> ProofPage:
       {_alignment_controls(db, job)}
       <h2>登记点记</h2><div class="controls">{render_pick_forms(contexts)}</div>
       <h2>标记与复核</h2>{_mark_table(job, marks)}
+      {render_pin_section(db, job, placement, marks)}
       <h2>签样与查回</h2>
       <div class="controls">
         <form method="post" action="{href}/issue"><button>签发已复核点</button></form>
@@ -158,6 +160,16 @@ def view(db: sqlite3.Connection, job_no: str) -> ProofPage:
       </div>
     '''
     return ProofPage(job, placement, grid, marks, contexts, html)
+
+
+def render_current_state(db: sqlite3.Connection, job_no: str) -> str:
+    """对位或领单冲突时回显的当前校样（只读，不新建取点上下文）。"""
+    job = JobCatalog(db).require_job(job_no)
+    placement = current_placement(db, job_no)
+    marks = project_marks(MarkRegister(db).list_marks(job_no), placement.transform)
+    grid = build_grid_view(job.media, placement.transform, marks)
+    return (f'<h2>当前校样回显</h2>{render_placement(placement)}{render_grid(grid)}'
+            f'{_mark_table(job, marks)}')
 
 
 def submit_pick(db: sqlite3.Connection, job_no: str, fields: Mapping[str, str]) -> tuple[int, str]:
